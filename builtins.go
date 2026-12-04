@@ -796,8 +796,7 @@ func filterSort(args []Value, kwargs map[string]Value) (Value, error) {
 	var items []Value
 	switch v := args[0]; {
 	case v.IsList():
-		items = make([]Value, v.AsList().Len())
-		copy(items, v.AsList().Items)
+		items = v.AsList().Items // only read: the sort permutes idx
 	case v.IsString():
 		for _, r := range v.AsString() {
 			items = append(items, NewString(string(r)))
@@ -843,11 +842,11 @@ func filterSort(args []Value, kwargs map[string]Value) (Value, error) {
 		idx[i] = i
 	}
 	sort.SliceStable(idx, func(i, j int) bool {
-		cmp := compareKeyLists(keys[idx[i]], keys[idx[j]])
+		c := compareKeyLists(keys[idx[i]], keys[idx[j]])
 		if reverse {
-			return cmp > 0
+			return c > 0
 		}
-		return cmp < 0
+		return c < 0
 	})
 
 	sorted := make([]Value, len(items))
@@ -860,10 +859,12 @@ func filterSort(args []Value, kwargs map[string]Value) (Value, error) {
 // attributePaths parses a sort attribute as Jinja2's make_multi_attrgetter
 // does: commas separate keys, dots separate the steps of one key, and a step
 // made only of digits is an integer. No attribute (none or undefined) is one
-// key with no steps, the item itself.
+// key with no steps, the item itself. Only none means no attribute: an
+// undefined one is a step that finds nothing, so every key is undefined and the
+// input order stands, as in Jinja2.
 func attributePaths(attr Value) [][]Value {
 	switch {
-	case attr.IsUndefined() || attr.IsNone():
+	case attr.IsNone():
 		return nil
 	case !attr.IsString():
 		return [][]Value{{attr}}
@@ -921,22 +922,34 @@ func sortKey(item Value, paths [][]Value, caseSensitive bool) []Value {
 }
 
 // sortGetItem is one step of an attribute path, following Python's obj[step]:
-// a string step looks up a dict key, an integer step indexes a list or a
-// string. Anything else is undefined.
+// a string step looks up a dict key, and an integer (or bool) step indexes a
+// list or a string, from the end when negative. Anything else is undefined.
 func sortGetItem(obj, step Value) Value {
-	switch {
-	case obj.IsDict() && step.IsString():
+	if obj.IsDict() && step.IsString() {
 		if v, ok := obj.AsDict().Get(step.AsString()); ok {
 			return v
 		}
-	case obj.IsList() && step.IsInt():
+		return Undefined()
+	}
+	if !step.IsInt() && !step.IsBool() {
+		return Undefined()
+	}
+	i := toInt64(step)
+	switch {
+	case obj.IsList():
 		items := obj.AsList().Items
-		if i := step.AsInt(); i >= 0 && i < int64(len(items)) {
+		if i < 0 {
+			i += int64(len(items))
+		}
+		if i >= 0 && i < int64(len(items)) {
 			return items[i]
 		}
-	case obj.IsString() && step.IsInt():
+	case obj.IsString():
 		runes := []rune(obj.AsString())
-		if i := step.AsInt(); i >= 0 && i < int64(len(runes)) {
+		if i < 0 {
+			i += int64(len(runes))
+		}
+		if i >= 0 && i < int64(len(runes)) {
 			return NewString(string(runes[i]))
 		}
 	}
@@ -974,6 +987,25 @@ func sortRank(v Value) int {
 	return 5
 }
 
+// compareIntFloat compares an int with a float exactly, as Python does. Going
+// through float64 alone would round ints above 2^53, and the sort would stop
+// being a consistent order. NaN sorts first, as cmp.Compare puts it.
+func compareIntFloat(i int64, f float64) int {
+	switch {
+	case math.IsNaN(f):
+		return 1
+	case f >= math.MaxInt64: // 2^63, past every int64
+		return -1
+	case f < math.MinInt64:
+		return 1
+	}
+	if fi := float64(i); fi != f {
+		return cmp.Compare(fi, f)
+	}
+	// f is a whole number within int64 range, so the conversion is exact.
+	return cmp.Compare(i, int64(f))
+}
+
 // sortCompare orders two sort keys. Numbers (bool, int and float together)
 // compare by value, strings by code point and lists element by element, as in
 // Python. Values Python cannot order against each other sort by type: none and
@@ -986,8 +1018,13 @@ func sortCompare(a, b Value) int {
 	}
 	switch ra {
 	case 1:
-		if a.IsFloat() || b.IsFloat() {
-			return cmp.Compare(toFloat64(a), toFloat64(b))
+		switch {
+		case a.IsFloat() && b.IsFloat():
+			return cmp.Compare(a.AsFloat(), b.AsFloat())
+		case a.IsFloat():
+			return -compareIntFloat(toInt64(b), a.AsFloat())
+		case b.IsFloat():
+			return compareIntFloat(toInt64(a), b.AsFloat())
 		}
 		return cmp.Compare(toInt64(a), toInt64(b))
 	case 2:
