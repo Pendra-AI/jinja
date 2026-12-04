@@ -2,6 +2,7 @@ package jinja
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -774,29 +775,264 @@ func filterReverse(args []Value, kwargs map[string]Value) (Value, error) {
 	return v, nil
 }
 
+// filterSort is Jinja2's sort(value, reverse=False, case_sensitive=False,
+// attribute=None). The arguments may be passed by position or keyword. A string
+// sorts its characters and a dict its keys, as Python's sorted() does. The sort
+// is stable in both directions: items with equal keys keep their input order.
+//
+// attribute names what to sort by. A dot walks into the item ("a.b", "args.0":
+// a part made only of digits is a list index), and a comma gives several keys,
+// compared in turn ("role,name"). Unless case_sensitive is true, string keys are
+// compared lowercased.
+//
+// Where Jinja2 raises because Python cannot order two keys (a number against a
+// string, None, a missing attribute), this sorts them by type instead, so a
+// template that rendered before keeps rendering. See sortCompare.
 func filterSort(args []Value, kwargs map[string]Value) (Value, error) {
-	if len(args) == 0 || !args[0].IsList() {
+	if len(args) == 0 {
 		return NewList(nil), nil
 	}
 
-	src := args[0].AsList().Items
-	items := make([]Value, len(src))
-	copy(items, src)
-
-	reverse := false
-	if r, ok := kwargs["reverse"]; ok && r.IsBool() {
-		reverse = r.AsBool()
+	var items []Value
+	switch v := args[0]; {
+	case v.IsList():
+		items = v.AsList().Items // only read: the sort permutes idx
+	case v.IsString():
+		for _, r := range v.AsString() {
+			items = append(items, NewString(string(r)))
+		}
+	case v.IsDict():
+		for _, k := range v.AsDict().Keys {
+			items = append(items, NewString(k))
+		}
+	default:
+		return NewList(nil), nil
 	}
 
-	sort.SliceStable(items, func(i, j int) bool {
-		cmp := compareValues(items[i], items[j])
-		if reverse {
-			return cmp > 0
+	param := func(pos int, name string) (Value, bool) {
+		if v, ok := kwargs[name]; ok {
+			return v, true
 		}
-		return cmp < 0
+		if len(args) > pos {
+			return args[pos], true
+		}
+		return Undefined(), false
+	}
+
+	reverse := false
+	if v, ok := param(1, "reverse"); ok {
+		reverse = v.IsTruthy()
+	}
+	caseSensitive := false
+	if v, ok := param(2, "case_sensitive"); ok {
+		caseSensitive = v.IsTruthy()
+	}
+	var paths [][]Value
+	if v, ok := param(3, "attribute"); ok {
+		paths = attributePaths(v)
+	}
+
+	keys := make([][]Value, len(items))
+	for i, item := range items {
+		keys[i] = sortKey(item, paths, caseSensitive)
+	}
+
+	idx := make([]int, len(items))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(i, j int) bool {
+		c := compareKeyLists(keys[idx[i]], keys[idx[j]])
+		if reverse {
+			return c > 0
+		}
+		return c < 0
 	})
 
-	return NewList(items), nil
+	sorted := make([]Value, len(items))
+	for i, k := range idx {
+		sorted[i] = items[k]
+	}
+	return NewList(sorted), nil
+}
+
+// attributePaths parses a sort attribute as Jinja2's make_multi_attrgetter
+// does: commas separate keys, dots separate the steps of one key, and a step
+// made only of digits is an integer. No attribute (none or undefined) is one
+// key with no steps, the item itself. Only none means no attribute: an
+// undefined one is a step that finds nothing, so every key is undefined and the
+// input order stands, as in Jinja2.
+func attributePaths(attr Value) [][]Value {
+	switch {
+	case attr.IsNone():
+		return nil
+	case !attr.IsString():
+		return [][]Value{{attr}}
+	}
+
+	var paths [][]Value
+	for key := range strings.SplitSeq(attr.AsString(), ",") {
+		var path []Value
+		for part := range strings.SplitSeq(key, ".") {
+			step := NewString(part)
+			if isASCIIDigits(part) {
+				if n, err := strconv.ParseInt(part, 10, 64); err == nil {
+					step = NewInt(n)
+				}
+			}
+			path = append(path, step)
+		}
+		paths = append(paths, path)
+	}
+	return paths
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// sortKey is the list of values item sorts by: the item itself when there is
+// no attribute, otherwise one value per attribute path. Strings are lowercased
+// unless caseSensitive, as Jinja2's ignore_case does (only the key itself, not
+// strings nested inside it).
+func sortKey(item Value, paths [][]Value, caseSensitive bool) []Value {
+	if len(paths) == 0 {
+		paths = [][]Value{nil}
+	}
+	key := make([]Value, len(paths))
+	for i, path := range paths {
+		v := item
+		for _, step := range path {
+			v = sortGetItem(v, step)
+		}
+		if !caseSensitive && v.IsString() {
+			v = NewString(strings.ToLower(v.AsString()))
+		}
+		key[i] = v
+	}
+	return key
+}
+
+// sortGetItem is one step of an attribute path, following Python's obj[step]:
+// a string step looks up a dict key, and an integer (or bool) step indexes a
+// list or a string, from the end when negative. Anything else is undefined.
+func sortGetItem(obj, step Value) Value {
+	if obj.IsDict() && step.IsString() {
+		if v, ok := obj.AsDict().Get(step.AsString()); ok {
+			return v
+		}
+		return Undefined()
+	}
+	if !step.IsInt() && !step.IsBool() {
+		return Undefined()
+	}
+	i := toInt64(step)
+	switch {
+	case obj.IsList():
+		items := obj.AsList().Items
+		if i < 0 {
+			i += int64(len(items))
+		}
+		if i >= 0 && i < int64(len(items)) {
+			return items[i]
+		}
+	case obj.IsString():
+		runes := []rune(obj.AsString())
+		if i < 0 {
+			i += int64(len(runes))
+		}
+		if i >= 0 && i < int64(len(runes)) {
+			return NewString(string(runes[i]))
+		}
+	}
+	return Undefined()
+}
+
+// compareKeyLists orders two sort keys element by element, as Python orders
+// lists: the first unequal pair decides, and a key that runs out first sorts
+// first.
+func compareKeyLists(a, b []Value) int {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if c := sortCompare(a[i], b[i]); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+// sortRank groups values that Python can order against each other. Values of
+// different ranks are ones Python refuses to compare; sortCompare orders them
+// by rank so the sort stays a consistent total order instead of failing.
+func sortRank(v Value) int {
+	switch {
+	case v.IsUndefined() || v.IsNone():
+		return 0
+	case v.IsBool() || v.IsNumber():
+		return 1
+	case v.IsString():
+		return 2
+	case v.IsList():
+		return 3
+	case v.IsDict():
+		return 4
+	}
+	return 5
+}
+
+// compareIntFloat compares an int with a float exactly, as Python does. Going
+// through float64 alone would round ints above 2^53, and the sort would stop
+// being a consistent order. NaN sorts first, as cmp.Compare puts it.
+func compareIntFloat(i int64, f float64) int {
+	switch {
+	case math.IsNaN(f):
+		return 1
+	case f >= math.MaxInt64: // 2^63, past every int64
+		return -1
+	case f < math.MinInt64:
+		return 1
+	}
+	if fi := float64(i); fi != f {
+		return cmp.Compare(fi, f)
+	}
+	// f is a whole number within int64 range, so the conversion is exact.
+	return cmp.Compare(i, int64(f))
+}
+
+// sortCompare orders two sort keys. Numbers (bool, int and float together)
+// compare by value, strings by code point and lists element by element, as in
+// Python. Values Python cannot order against each other sort by type: none and
+// undefined, then numbers, strings, lists, dicts and anything else. Two dicts,
+// or two none-or-undefined values, compare equal.
+func sortCompare(a, b Value) int {
+	ra, rb := sortRank(a), sortRank(b)
+	if ra != rb {
+		return cmp.Compare(ra, rb)
+	}
+	switch ra {
+	case 1:
+		switch {
+		case a.IsFloat() && b.IsFloat():
+			return cmp.Compare(a.AsFloat(), b.AsFloat())
+		case a.IsFloat():
+			return -compareIntFloat(toInt64(b), a.AsFloat())
+		case b.IsFloat():
+			return compareIntFloat(toInt64(a), b.AsFloat())
+		}
+		return cmp.Compare(toInt64(a), toInt64(b))
+	case 2:
+		return strings.Compare(a.AsString(), b.AsString())
+	case 3:
+		return compareKeyLists(a.AsList().Items, b.AsList().Items)
+	}
+	return 0
 }
 
 func filterUnique(args []Value, kwargs map[string]Value) (Value, error) {
